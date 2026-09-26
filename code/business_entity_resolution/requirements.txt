@@ -1,0 +1,6 @@
+polars==1.42.1
+rapidfuzz==3.14.1
+scikit-learn==1.7.2
+xgboost==3.2.0
+numpy==2.3.3
+text-unidecode==1.3
