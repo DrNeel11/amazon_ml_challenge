@@ -32,16 +32,30 @@ import scipy.sparse as sp
 
 from tfidf_blocking import VIEWS, build_vocab, build_matrix, topk_neighbors
 
-PP = "D:/ml_amazon_work/pp"
-OUT = "D:/ml_amazon_work/tfidf_cands"
-TMP = "D:/ml_amazon_work/tfidf_tmp"
+from config import CANDS as OUT, PP, TMP
 MAX_DF = 5000
 TOPK = {"name": 10, "addr": 10, "all": 20, "cross": 10}
+# Reverse direction: each S2/S3 record also nominates its top-K S1 entities.
+# In dense areas (one building, many businesses; common names) a corrupted
+# true copy falls outside its entity's top-K, but the entity is usually near
+# the top of the *record's* list: reverse top-5 over these views recovered
+# ~51% of forward-blocking misses on train (India S3, US S2). The address
+# view alone recovered little and is skipped.
+TOPK_REV = {"name": 5, "all": 5, "cross": 5}
+# ER_WIDE=1: roughly double every list (for a large-memory machine). The
+# final candidate file is written after the stage-1 filter, so wider
+# retrieval here does not enlarge the submitted candidate set.
+if os.environ.get("ER_WIDE") == "1":
+    TOPK = {"name": 20, "addr": 20, "all": 40, "cross": 20}
+    TOPK_REV = {"name": 10, "addr": 5, "all": 10, "cross": 10}
 TRAIN_S1_FRACTION = 1.0
-N_WORKERS = 6
+N_WORKERS = int(os.environ.get("ER_WORKERS", "8"))
 ROWS_PER_TASK = 20000
 
-SPLIT_COUNTRIES = {"train": ["India", "US"], "test": ["India", "US", "France"]}
+def split_countries(split):
+    """Countries present in a split's Source-1 file, read from the data:
+    country is an open set of labels (test adds France), never hard-coded."""
+    return sorted(pl.scan_parquet(f"{PP}/{split}_s1/*.parquet").select(pl.col("country").unique()).collect()["country"].drop_nulls())
 
 _A = None
 _BT = None
@@ -118,6 +132,12 @@ def run_country(split, country):
             rows_l.append(r)
             cols_l.append(c)
             print(f"[{split}/{country}/{src}] view={v} topk pairs={len(r)} ({time.time()-t:.0f}s)", flush=True)
+            if v in TOPK_REV:
+                t = time.time()
+                rb, ca = parallel_topk(B[v], A[v].T.tocsr(), TOPK_REV[v], f"{split}_{country}_{src}_{v}_rev")
+                rows_l.append(ca)
+                cols_l.append(rb)
+                print(f"[{split}/{country}/{src}] view={v} reverse topk pairs={len(rb)} ({time.time()-t:.0f}s)", flush=True)
 
         key = np.unique(np.concatenate(rows_l).astype(np.int64) * B["all"].shape[0] + np.concatenate(cols_l))
         rows = (key // B["all"].shape[0]).astype(np.int32)
@@ -139,5 +159,5 @@ def run_country(split, country):
 if __name__ == "__main__":
     splits = sys.argv[1:] if len(sys.argv) > 1 else ["train", "test"]
     for split in splits:
-        for country in SPLIT_COUNTRIES[split]:
+        for country in split_countries(split):
             run_country(split, country)

@@ -22,11 +22,14 @@ Per pair:
   so exact equality is complemented by graded similarity: edit distance,
   truncation (one number a prefix of the other) and a digit-string ratio.
 """
+import os
+
 import numpy as np
 import polars as pl
 from rapidfuzz import fuzz, process
 from rapidfuzz.distance import Levenshtein
 
+from config import WORK
 from normalize import LEGAL_SUFFIXES
 from style import STYLE_BASE, STYLE_COLS, style_exprs
 from tfidf_blocking import skeleton_expr
@@ -45,7 +48,43 @@ FEATURE_COLS = (
     + [f"rk_{c}" for c in RANKED]
     + [f"gap_{c}" for c in RANKED]
     + STYLE_COLS
+    + ["lf_eq", "lf_conflict", "lf_n1", "lf_n2"]
 )
+
+# Record-level "real corrupted copy" score from copy_model.py (out-of-fold on
+# train). Used whenever copy_model.py has written its scores for this WORK.
+COPY_SCORES = f"{WORK}/copy_scores.parquet"
+USE_COPY = os.path.exists(COPY_SCORES)
+if USE_COPY:
+    FEATURE_COLS = FEATURE_COLS + ["rec_copy"]
+_copy_cache = []
+
+
+def _copy_scores():
+    if not _copy_cache:
+        _copy_cache.append(pl.read_parquet(COPY_SCORES))
+    return _copy_cache[0]
+
+# Legal forms (LLC / Inc / Pvt Ltd / SARL / SAS / SCI ...), canonicalised.
+# Stripped from the core name as noise, but true copies keep the form: same
+# form in 98.7% of US / 84% of India matched pairs (when both carry one) vs
+# 52% / 61% of hard non-matches, and 99.2% of confident France pairs — where
+# the form is often the only difference between S1 entities.
+LEGAL_FORMS = {
+    "inc": "inc", "incorporated": "inc", "llc": "llc", "llp": "llp", "lp": "lp", "ltd": "ltd",
+    "limited": "ltd", "corp": "corp", "corporation": "corp", "co": "co", "company": "co", "plc": "plc",
+    "pc": "pc", "pa": "pa", "pllc": "pllc", "pvt": "pvt", "private": "pvt", "opc": "opc",
+    "sarl": "sarl", "sas": "sas", "sasu": "sasu", "sa": "sa", "eurl": "eurl", "sci": "sci",
+    "snc": "snc", "ei": "ei",
+}
+
+
+def legal_forms_expr(expr):
+    return (
+        expr.fill_null("").str.split(" ")
+        .list.eval(pl.element().replace_strict(LEGAL_FORMS, default=None)).list.drop_nulls()
+        .list.unique().list.sort()
+    )
 
 # Words injected into S2/S3 names by the corruption process: measured on
 # train pairs, each appears in the S2/S3 name but not in the matched S1 name
@@ -63,7 +102,7 @@ _CORE_STOP = sorted(NAME_NOISE | {w for w in LEGAL_SUFFIXES if w.isalpha()})
 _EXTRA_LEET = [("6", "g"), ("9", "g")]
 
 
-def core_name_expr(expr):
+def core_name_expr(expr, stop=None):
     fixed = pl.element()
     for d, c in _EXTRA_LEET:
         fixed = fixed.str.replace_all(d, c, literal=True)
@@ -74,11 +113,49 @@ def core_name_expr(expr):
             .then(fixed).otherwise(pl.element())
         )
         .list.eval(pl.element().filter(
-            (pl.element().str.len_chars() > 0) & ~pl.element().is_in(_CORE_STOP)
+            (pl.element().str.len_chars() > 0) & ~pl.element().is_in(stop or _CORE_STOP)
             & ~pl.element().str.contains(r"^\d+$")
         ))
         .list.join(" ")
     )
+
+
+# France (test only, no training labels): names are built from a small
+# template vocabulary of generic words ("Pornic Club", "Calais Amicale",
+# "Tribu Centre EI") and the France copies swap them freely — "Pantheon
+# Centre SARL | 7341 Rue Pierre de Roubaix" -> "Pantheon Loisirs SARL | 7341
+# RUE PIERRE DE ROUBAIX", "Lycée Dame" -> "LYCÉE DAME FRANCE". The India/US
+# model reads a swapped word as the decoy signature, so for France the core
+# name keeps only the distinctive words (full-name features still see the
+# generic ones). A name made only of generic words keeps its normal core.
+FR_GENERIC = {
+    "club", "amicale", "ecole", "maison", "centre", "comite", "union", "sportive", "amis",
+    "primaire", "parents", "pharmacie", "maternelle", "association", "college", "federation",
+    "fetes", "institut", "anciens", "compagnie", "cie", "societe", "sante", "groupe", "foyer",
+    "agricole", "danse", "ets", "etablissements", "fils", "freres", "associes", "france",
+    "loisirs", "patrimoine", "lycee", "holding", "participations", "developpement",
+    "international", "services", "conseil", "cabinet", "atelier", "immobilier", "sport",
+    "culture", "education", "formation", "gestion", "hospitalier", "clinique", "ehpad",
+}
+# The French corruption drops the template word and appends a noise suffix
+# ("Roubaix Loisirs SAS" -> "Roubaix SAS Groupe", "Nantes Club SAS" -> "Nantes
+# SAS Et Fils", "Dassistance & Cie" -> "DASSISTANCE & COMPAGNIE") — the French
+# counterpart of the US "Center"/"Services" additions in NAME_NOISE. Only these
+# suffix words are stripped from the France core; the template words (club,
+# amicale, sportive, ...) stay, because they separate real French twins
+# ("Pornic Club" vs "Pornic Amicale" at different addresses). Stripping all
+# generic words (FR_GENERIC) collapsed those twins and made France less certain.
+FR_NOISE = {
+    "fils", "freres", "groupe", "developpement", "cie", "compagnie", "associes", "france",
+    "holding", "participations", "international", "services", "et", "societe",
+}
+_CORE_STOP_FR = sorted(set(_CORE_STOP) | FR_NOISE)
+
+
+def core_name_by_country(name_col="name_clean", country_col="country"):
+    base = core_name_expr(pl.col(name_col))
+    fr = core_name_expr(pl.col(name_col), _CORE_STOP_FR)
+    return pl.when((pl.col(country_col) == "France") & (fr != "")).then(fr).otherwise(base)
 
 
 _EMPTY = pl.lit([], dtype=pl.List(pl.String))
@@ -105,7 +182,7 @@ def text_table(lf, common_words=()):
         pl.col("name_clean").fill_null(""),
         pl.col("addr_clean").fill_null(""),
         skeleton_expr(pl.col("name_clean").fill_null("")).alias("name_skel"),
-        core_name_expr(pl.col("name_clean")).alias("name_core"),
+        core_name_by_country().alias("name_core"),
         digits.list.unique().alias("digits"),
         digits.list.first().alias("first_num"),
         pl.col("addr_tokens").fill_null(_EMPTY).list.eval(
@@ -145,6 +222,18 @@ def list_context(df):
         out[f"rk_{c}"] = rank
         out[f"gap_{c}"] = (np.repeat(best, sizes) - v).astype(np.float32)
     return out
+
+
+def _legal_form_cols():
+    f1, f2 = legal_forms_expr(pl.col("name_clean")), legal_forms_expr(pl.col("name_clean_2"))
+    n1, n2 = f1.list.len(), f2.list.len()
+    both = (n1 > 0) & (n2 > 0)
+    return [
+        pl.when(both).then((f1.list.join(" ") == f2.list.join(" ")).cast(pl.Float32)).otherwise(-1.0).cast(pl.Float32).alias("lf_eq"),
+        pl.when(both).then((f1.list.set_intersection(f2).list.len() == 0).cast(pl.Float32)).otherwise(-1.0).cast(pl.Float32).alias("lf_conflict"),
+        n1.cast(pl.Float32).alias("lf_n1"),
+        n2.cast(pl.Float32).alias("lf_n2"),
+    ]
 
 
 def add_features(cand, s1_text, other_text, is_s3):
@@ -198,6 +287,8 @@ def add_features(cand, s1_text, other_text, is_s3):
         "is_s3": np.full(df.height, 1.0 if is_s3 else 0.0, dtype=np.float32),
     }
     ctx_cols = ["n_cands"] + [f"rk_{c}" for c in RANKED] + [f"gap_{c}" for c in RANKED]
+    if USE_COPY:
+        df = df.join(_copy_scores(), on="entity_id", how="left", maintain_order="left")
     digit_jac, _ = _jaccard("digits", "digits_2")
     street_jac, street_inter = _jaccard("street", "street_2")
     df = df.with_columns(
@@ -221,6 +312,8 @@ def add_features(cand, s1_text, other_text, is_s3):
         pl.col("name_clean_2").str.len_chars().cast(pl.Float32).alias("name_len_2"),
         pl.col("addr_clean").str.len_chars().cast(pl.Float32).alias("addr_len_1"),
         pl.col("addr_clean_2").str.len_chars().cast(pl.Float32).alias("addr_len_2"),
+        *_legal_form_cols(),
+        *([pl.col("rec_copy").fill_null(0.0)] if USE_COPY else []),
         *[pl.col(f"sty_{k}").alias(f"s1s_{k}") for k in STYLE_BASE],
         *[pl.col(f"sty_{k}_2").alias(f"rs_{k}") for k in STYLE_BASE],
     ).with_columns([pl.Series(k, v) for k, v in feats.items()])

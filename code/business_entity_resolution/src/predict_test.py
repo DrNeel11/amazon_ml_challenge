@@ -14,9 +14,9 @@ import polars as pl
 
 from train_model import THRESH_PATH, one_owner, score_both_stages
 
-PP = "D:/ml_amazon_work/pp"
-OUT_DIR = "../../../output"
-COUNTRIES = ["India", "US", "France"]
+from config import OUTPUT as OUT_DIR, PP, WORK
+from tfidf_candidates import split_countries
+COUNTRIES = split_countries("test")
 N_BUCKETS = 32
 
 
@@ -36,7 +36,7 @@ def write_grouped(pair_lfs, s1_ids_df, out_path, id_col_name, tmp_prefix):
     N_BUCKETS files (every row of an entity lands in the same bucket), then
     each small bucket is grouped on its own.
     """
-    part_dir = f"D:/ml_amazon_work/{tmp_prefix}_parts"
+    part_dir = f"{WORK}/{tmp_prefix}_parts"
     os.makedirs(part_dir, exist_ok=True)
     for f in os.listdir(part_dir):
         os.remove(os.path.join(part_dir, f))
@@ -84,7 +84,12 @@ def main():
     # candidate filter (p1 >= stage2.P_MIN) — the set the final stage-2
     # matcher runs inference over, i.e. the last filtering stage, which is
     # what candidate_pairs.tsv must contain.
-    scored = pl.concat([score_both_stages("test", c, None) for c in COUNTRIES])
+    scored = pl.concat([
+        score_both_stages("test", c, None).with_columns(pl.lit(c).alias("country")) for c in COUNTRIES
+    ])
+    # Keep the scores: a new threshold / per-country rule is then a matter of
+    # seconds (rethreshold.py) instead of re-running both stages.
+    scored.write_parquet(f"{WORK}/test_scored.parquet")
     write_grouped([scored.lazy()], s1_ids, f"{OUT_DIR}/candidate_pairs.tsv", "candidate_entity_ids", "cand")
     print(f"wrote candidate_pairs.tsv ({scored.height} pairs, {scored.height / s1_ids.height:.1f}/S1)", flush=True)
 

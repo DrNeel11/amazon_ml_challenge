@@ -1,7 +1,7 @@
 """Compute features for every TF-IDF candidate file; label train rows.
 
-Input:  D:/ml_amazon_work/tfidf_cands/{split}_{country}_{src}.parquet
-Output: D:/ml_amazon_work/feats/{split}_{country}_{src}/part-*.parquet
+Input:  <WORK>/tfidf_cands/{split}_{country}_{src}.parquet
+Output: <WORK>/feats/{split}_{country}_{src}/part-*.parquet
 
 The per-entity list context (ranks, gap-to-best) needs each S1 entity's full
 candidate list, so it is computed on the whole file first; the text joins
@@ -16,10 +16,7 @@ import polars as pl
 
 from features import add_features, common_addr_words, list_context, text_table
 
-PP = "D:/ml_amazon_work/pp"
-CANDS = "D:/ml_amazon_work/tfidf_cands"
-OUT = "D:/ml_amazon_work/feats"
-GT = "../../../dataset/train/train_ground_truth.tsv"
+from config import CANDS, FEATS as OUT, GT, PP
 CHUNK = 2_000_000
 
 

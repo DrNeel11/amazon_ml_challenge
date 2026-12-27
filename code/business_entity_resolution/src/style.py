@@ -14,8 +14,18 @@ STYLE_BASE = ["nl", "al", "anull", "nup", "nlo", "aup", "alo", "nna", "ana", "nd
               "np", "ap", "ac", "nw", "aw", "n2s", "a2s"]
 
 
+def _fold_fr(expr):
+    """France only: fold accents (é -> e). Clean French S1 names carry accents
+    (15.7% of names, 28.3% of addresses) while India/US S1 text never does, so
+    raw non-ASCII counts would put France outside everything the model was
+    trained on and read normal French spelling as a corruption fingerprint."""
+    folded = expr.str.normalize("NFKD").str.replace_all(r"\p{Mn}", "")
+    return pl.when(pl.col("country") == "France").then(folded).otherwise(expr)
+
+
 def style_exprs(prefix):
-    n, a = pl.col("business_name").fill_null(""), pl.col("business_address").fill_null("")
+    n = _fold_fr(pl.col("business_name").fill_null(""))
+    a = _fold_fr(pl.col("business_address").fill_null(""))
     exprs = {
         "nl": n.str.len_chars(), "al": a.str.len_chars(),
         "anull": pl.col("business_address").is_null() | (a == ""),

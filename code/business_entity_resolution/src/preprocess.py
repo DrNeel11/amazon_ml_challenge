@@ -201,7 +201,8 @@ if __name__ == "__main__":
     # Run build_translit_dict.py once against a first (dictionary-less)
     # preprocessing pass before this, so native-script names are mapped.
     import sys, time
-    work = sys.argv[1] if len(sys.argv) > 1 else "D:/ml_amazon_work"
+    from config import DATASET, WORK
+    work = sys.argv[1] if len(sys.argv) > 1 else WORK
     dict_path = f"{work}/translit_dict.parquet"
     import os
     name_dict = pl.read_parquet(dict_path) if os.path.exists(dict_path) else None
@@ -211,7 +212,7 @@ if __name__ == "__main__":
         if s != "s1" and seg is None:
             seg = Segmenter(s1_name_counts([f"{work}/pp/{sp}_s1/*.parquet" for sp in ("train", "test")]))
         n = preprocess_to_parquet(
-            f"../../../dataset/{split}/{split}_source{s[1]}.tsv", f"{work}/pp/{split}_{s}", name_dict,
+            f"{DATASET}/{split}/{split}_source{s[1]}.tsv", f"{work}/pp/{split}_{s}", name_dict,
             seg=seg if s != "s1" else None,
         )
         print(f"{split}_{s}: {n} rows ({time.time() - t:.1f}s)", flush=True)

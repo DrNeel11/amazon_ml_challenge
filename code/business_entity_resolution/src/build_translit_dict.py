@@ -10,13 +10,13 @@ position (only when both names have the same word count) and keeping each
 native word's dominant English counterpart recovers the exact English word.
 
 Uses only the provided training data (no external lookup). Output:
-D:/ml_amazon_work/translit_dict.parquet with columns (native, english).
+<WORK>/translit_dict.parquet with columns (native, english).
 """
 import polars as pl
 
-PP = "D:/ml_amazon_work/pp"
-GT = "../../../dataset/train/train_ground_truth.tsv"
-OUT = "D:/ml_amazon_work/translit_dict.parquet"
+from config import GT, PP, WORK
+
+OUT = f"{WORK}/translit_dict.parquet"
 MIN_COUNT = 2
 MIN_SHARE = 0.6
 

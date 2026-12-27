@@ -1,7 +1,25 @@
 # Business Entity Resolution — Pipeline
 
-Blocking + gradient-boosted classifier approach to matching Source-1 business
-records against Source-2/3 records across US, India and France.
+Matches every Source-1 business to its noisy copies in Source 2 and Source 3
+(US, India, and the unseen test country France). Final leaderboard score:
+**0.987410** (macro per-entity F0.5).
+
+```
+raw TSV ──► preprocess (+ France patch) ──► TF-IDF retrieval (4 views, forward + reverse)
+        ──► pair features ──► stage 1 XGBoost (2 folds)
+        ──► transformer cross-encoder: two XLM-RoBERTa-base models fine-tuned on
+            "name | address" pairs (cross-fitted), one match score per candidate pair
+        ──► stage 2 XGBoost (siblings, rivals, legal form, word alignment,
+            record style + the transformer score and its rank among rivals)
+        ──► one-owner rule + decision: expected-F0.5 top-m per S1 (India/US),
+            threshold 0.85 (France) ──► matching_results.tsv / candidate_pairs.tsv
+```
+
+The transformer reads both records' raw text together ("cross-encoder", as
+in Ditto) and outputs how likely they are the same business. It is the
+largest single gain of the final version: MiniLM took the leaderboard from
+0.983085 to 0.984545, XLM-R to 0.986834, the cross-fitted XLM-R pair to
+0.987296, and the final decision layer (below) to 0.987410.
 
 ## Setup
 
@@ -9,170 +27,96 @@ records against Source-2/3 records across US, India and France.
 pip install -r requirements.txt
 ```
 
-Python 3.12. No GPU required. The pipeline reads `dataset/train/*.tsv` and
-`dataset/test/*.tsv` (paths are relative to `code/business_entity_resolution/src/`,
-three levels up from the repo root: `../../../dataset/...`).
+Python 3.12. An NVIDIA GPU (24 GB) is used for XGBoost (`device="cuda"`) and for
+fine-tuning the cross-encoder; set `ER_DEVICE=cpu` to run XGBoost on CPU
+(the cross-encoder still needs a GPU in practice). The final run used a GCP
+g2-standard-32 (1x L4, 128 GB RAM) plus an n2-highmem-32 for feature building.
 
-**Working directory for large intermediates:** every stage below reads/writes
-large intermediate parquet files under a working directory referred to as
-`$WORK` in this README (this run used `D:/ml_amazon_work`, a separate drive
-with enough free space and RAM headroom — the source `.tsv` files and
-row-by-row string-similarity scoring over hundreds of millions of candidate
-pairs do not fit comfortably in memory or on a constrained system drive). Edit
-the `PP` / `CAND` / `FEAT_DIR` / `PRUNED_DIR` / output-path constants at the
-top of each script in `src/` to point at wherever you have space; nothing
-else needs to change. Final outputs always go to the repo's own `output/`
-folder.
+**Paths** are in `src/config.py`. Dataset, `models/` and `output/` resolve
+relative to the repository root, i.e. two levels above this folder. Put the
+provided data there as `dataset/train/…` and `dataset/test/…` (next to
+`output/` and `code/`); `train/train_ground_truth.tsv` is read from
+`dataset/train/`. Intermediate data (tens of GB) goes to
+`$ER_WORK` (default `D:/ml_amazon_work`; e.g. `export ER_WORK=$HOME/work`).
 
-## Pipeline (run in order)
+**Models used** (all pretrained weights are open-licensed, far below the
+8B-parameter cap, fine-tuned only on the provided training data; no external
+data or lookup of any kind):
 
-1. **`preprocess.py`** — normalizes each raw source file into
-   `$WORK/pp/{split}_{s1,s2,s3}/*.parquet`: lowercased/transliterated/
-   punctuation-stripped name and address strings, plus `name_tokens`,
-   `addr_tokens` (significant words) and `digit_tokens` (house/PIN/ZIP
-   numbers) list columns used for blocking. Transliteration
-   (`text-unidecode`) turns non-Latin script into an approximate Latin
-   phonetic form so cross-script comparison is possible. Run:
-   ```python
-   from preprocess import preprocess_to_parquet
-   preprocess_to_parquet("../../../dataset/train/train_source1.tsv", "$WORK/pp/train_s1")
-   # ... one call per (split, source) — see the __main__ block pattern in build_candidates.py
-   ```
+| Model | License | Parameters | Role |
+| --- | --- | --- | --- |
+| `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Apache-2.0 | 118M | earlier cross-encoder (development only) |
+| `FacebookAI/xlm-roberta-base` | MIT | 279M | **final cross-encoder** (two fine-tuned copies, cross-fitted) |
+| XGBoost classifiers | — | — | trained from scratch |
 
-2. **`build_candidates.py`** — blocking / candidate generation. For every
-   `(split, country, source1-vs-other)` combination, unions three inverted-
-   index token joins (name tokens, address tokens, address digit tokens),
-   each with its own corpus-wide document-frequency cap so combinatorially-
-   common words don't blow up the candidate space (see the module docstring
-   in `blocking.py` for why a single global cutoff doesn't work on this
-   dataset). Writes `$WORK/candidates/{split}_{country}/{s2,s3}.parquet`.
-   ```bash
-   python build_candidates.py train test
-   ```
+## Run
 
-3. **`build_features.py`** — joins each candidate pair back to its two source
-   records and computes similarity features (`features.py`): character-level
-   and token-level ratios on name and address, token-set Jaccard, digit/
-   postal-code overlap, length and first-token signals. Streams in bounded
-   chunks (candidate volume is ~275M rows total — far more than fits in RAM
-   at once). Train rows also get an `is_match` label from
-   `train_ground_truth.tsv`. Writes
-   `$WORK/features/{split}_{country}_{s2,s3}/part-*.parquet`.
-   ```bash
-   # one combo at a time — see the memory-safety note below
-   python build_features.py train India s2
-   python build_features.py train India s3
-   python build_features.py train US s2
-   python build_features.py train US s3
-   python build_features.py test India s2
-   python build_features.py test India s3
-   python build_features.py test US s2
-   python build_features.py test US s3
-   python build_features.py test France s2
-   python build_features.py test France s3
-   ```
-   **Run combos sequentially, not in parallel.** This was tuned on a machine
-   with ~16-32GB RAM; three combos launched concurrently exhausted memory
-   and caused a silent partial write in one case (caught by the row-count
-   check at the end of `run()` — if a combo's written row count doesn't
-   match its candidate count, the script raises rather than leaving bad
-   output on disk).
+`run_all.sh` runs every step in order (about 10 h on the machine above):
 
-4. **`prune_candidates.py`** — the challenge ranks a *smaller* per-entity
-   candidate set higher, independent of the F_0.5 leaderboard score, and raw
-   blocking is deliberately wide (recall-first). This stage ranks each
-   entity's candidates by a cheap proxy score (`max()` of the raw name/addr
-   similarity ratios already computed in `build_features.py`'s output — no
-   model involved, so `candidate_pairs.tsv` keeps a meaning distinct from
-   `matching_results.tsv`) and keeps only the top K=15. K was picked by
-   direct measurement against exact train labels (`analyze_pruning.py`):
-   K=15 retains 98.5% of blocking's own recall at 13.3% of the raw volume.
-   Runs on both train (for training the classifier on the same distribution
-   it'll see at inference) and test. Writes
-   `$WORK/pruned_features/{split}_{country}_{s2,s3}/part-*.parquet`.
-   ```bash
-   python prune_candidates.py
-   ```
+```bash
+ER_WORK=$HOME/work bash run_all.sh
+```
 
-5. **`train_model.py`** — splits Source-1 entities (not rows) 80/20 by a
-   hash of `entity_id` so validation entities are never touched during
-   training. Trains an `xgboost.XGBClassifier` (hist tree method,
-   `scale_pos_weight` set from the training class balance) on the *pruned*
-   train set — small enough (~35M rows) after pruning to train on directly
-   and in full, no negative downsampling needed. Validation scoring runs the
-   same pruned candidate set for held-out entities and sweeps a probability
-   threshold to maximize macro-averaged per-entity F_0.5 — matching exactly
-   how the challenge scores submissions, including entities blocking/pruning
-   left zero candidates for (predicted empty) and true singletons. Saves
-   `models/xgb_matcher.json` and `models/threshold.json`.
-   ```bash
-   python train_model.py fit
-   python train_model.py tune
-   ```
-   **Run `fit` and `tune` as two separate invocations, not a combined
-   script.** On the memory-constrained machine this was built on (no
-   pagefile — see below), keeping each phase in its own fresh process
-   avoided allocator fragmentation building up across both phases in one
-   long-running process.
+| Step | Command | Output (under `$ER_WORK` unless noted) |
+| --- | --- | --- |
+| 1 | `preprocess.py`, `build_translit_dict.py`, `preprocess.py` | `pp/{split}_{s1,s2,s3}/` cleaned text, tokens |
+| 1b | `fr_patch.py` | France test rows: region/département and dotted legal forms normalized |
+| 2 | `tfidf_candidates.py train test` | `tfidf_cands/` candidate pairs + 4 view cosines |
+| 3 | `copy_model.py` | `copy_scores.parquet` (record looks like a corrupted copy) |
+| 4 | `build_features.py` (per split/country/source) | `feats/` pair features, train labels |
+| 5 | `train_model.py fit1 / fit2 / tune` | `models/stage1_fold{0,1}.json`, `models/stage2.json`, validation caches |
+| 6 | `cross_encoder.py train / score_pool` (CE_NAME=xl on fold 0, xl1 on fold 1) | `xl_model/`, `xl1_model/`, out-of-fold pool scores |
+| 7 | `exp_xfit.py eval` (depth 10, and depth 12 with `ER_DEPTH=12 ER_TREES=3000 ER_LR=0.04 XF_TAG=_d12`) | `stage2_xo.json`, `stage2_xo_d12.json` |
+| 8 | `predict_ce.py frames / pairs`, `cross_encoder.py score_test` (both models), `exp_xfit.py test`, `CE_SET=xo predict_ce.py predict` (depth 10, and depth 12 with `PCE_TAG=_d12 PCE_MODEL=…/stage2_xo_d12.json`) | `test_scored_xo.parquet`, `test_scored_xo_d12.parquet` (stage-1 cut p1 >= 0.02) |
+| 9 | `final_select.py` | `output/matching_results.tsv`, `output/candidate_pairs.tsv` |
 
-6. **`predict_test.py`** — scores every *pruned* test candidate row with the
-   trained model in chunks, keeps rows at/above the tuned threshold, and
-   writes both submission files: `output/candidate_pairs.tsv` (every pruned
-   candidate, grouped per S1 entity — the exact set fed to the model) and
-   `output/matching_results.tsv` (the thresholded predictions, grouped per
-   S1 entity). Every `test_source1.tsv` entity gets a row in both files,
-   empty when no match/candidate exists.
-   ```bash
-   python predict_test.py
-   ```
+Validate before submitting (`run_all.sh` does this automatically when the
+organizers' `utils/validate_submission.py` sits at the repository root):
 
-7. Validate before submitting:
-   ```bash
-   python ../../../utils/validate_submission.py \
-       --matching ../../../output/matching_results.tsv \
-       --candidate ../../../output/candidate_pairs.tsv \
-       --test-dir ../../../dataset/test
-   ```
+```bash
+python ../../utils/validate_submission.py --check-ids
+```
 
-## Diagnostic / tuning utilities (not part of the production run path)
-
-- **`eval_blocking.py`** — sweeps name/address/digit document-frequency caps
-  against sampled ground-truth recall while tuning `build_candidates.py`'s
-  constants. Kept for reproducibility of that tuning process.
-- **`analyze_pruning.py`** — measures, from exact train labels, how much
-  true-match recall survives pruning to the top-K candidates per entity at
-  several K values. Produced the table `prune_candidates.py`'s K=15 default
-  is based on.
-
-## A note on the memory environment this was built on
-
-The development machine's system drive was essentially full (a few GB free),
-which left Windows unable to allocate a pagefile — no virtual-memory cushion
-above physical RAM. Operations that should trivially fit in 32GB (a
-`group_by` with list aggregation, a window-function rank, even a single
-`to_numpy()` call producing a multi-GB float64 array) failed unpredictably as
-a result. Every script that touches a non-trivial row count was built around
-this: chunked streaming reads (`collect_batches`), `sink_parquet` instead of
-`.collect()`, manual hash-bucketed disk partitioning instead of large
-in-memory `group_by`/`rank` calls (see `predict_test.py`'s `write_grouped`
-docstring and `prune_candidates.py`), float32 instead of the default float64
-`to_numpy()` upcast, and `train_model.py`'s split into separately-invoked
-`fit`/`tune` stages. None of this is necessary on a machine with normal
-virtual memory headroom, but it's why the code looks more defensive about
-memory than the data volumes alone would suggest.
+`final_select.py` rebuilds both submission files from the saved test scores in
+seconds (it reproduces the submitted files byte for byte), so the decision rule
+can be changed without re-running any model.
 
 ## Module map
 
 | File | Role |
 | --- | --- |
-| `normalize.py` | Shared vocab: legal-suffix stopwords, address abbreviation expansions |
-| `preprocess.py` | Vectorized (polars) text cleaning + tokenization |
-| `blocking.py` | Inverted-index candidate generation with per-field frequency caps |
-| `build_candidates.py` | Driver: runs blocking for every split/country/source combo |
-| `features.py` | Pairwise similarity feature computation (rapidfuzz + token-set Jaccard) |
-| `build_features.py` | Driver: joins candidates to records, computes features, labels train rows |
-| `prune_candidates.py` | Prunes each entity's candidates to the top-K by proxy score |
-| `train_model.py` | Trains the classifier (`fit`) and tunes the decision threshold (`tune`) |
-| `predict_test.py` | Scores pruned test candidates, writes the two submission TSVs |
-| `eval_blocking.py` | Blocking-parameter tuning/diagnostic tool (not part of the run path) |
-| `analyze_pruning.py` | Pruning K-selection diagnostic tool (not part of the run path) |
+| `config.py` | Shared paths (`ER_WORK`) |
+| `normalize.py` | Legal-suffix and address-abbreviation vocabularies |
+| `preprocess.py` | Vectorized text cleaning, transliteration, French street abbreviations/articles |
+| `build_translit_dict.py` | Native-script → English word dictionary mined from train pairs |
+| `segment.py` | Splits glued web-style names ("carpentersunionlocal.com") into S1 words |
+| `fr_patch.py` | France-only normalization (region/département, dotted legal forms) |
+| `tfidf_blocking.py`, `tfidf_candidates.py` | TF-IDF nearest-neighbour retrieval over name / address / all / cross views |
+| `features.py`, `build_features.py` | Pair features: cosines, rapidfuzz similarities, numbers, core name, legal form, list ranks |
+| `style.py` | Record style counts (casing, spacing, tags) — fingerprints of the corruption step |
+| `copy_model.py` | Character n-gram model: does a record look like a corrupted copy? |
+| `token_align.py` | Word-alignment features: typo vs. replaced word (decoys) |
+| `stage2.py` | Sibling / rival / legal-form features for the second stage |
+| `train_model.py` | Stage-1 and stage-2 training, validation, one-owner rule, metric |
+| `cross_encoder.py` | Fine-tunes and runs the transformer cross-encoder |
+| `exp_ce.py` | Test-like A/B of stage 2 with different cross-encoders (shared feature helpers) |
+| `exp_xfit.py` | Cross-fitted XLM-R score, final stage 2 on all train entities, test score averaging |
+| `predict_ce.py` | Test scoring with the final stage 2 |
+| `predict_test.py` | Test scoring with the base stage 2 (earlier submissions) |
+| `final_select.py` | Final decision layer: expected-F0.5 selection (India/US), 0.85 threshold (France) |
+| `exp_ef.py` | Expected-F0.5 top-m selection per S1 entity |
+| `rethreshold.py` | Writes submission files from saved scores with thresholds (earlier uploads) |
+
+Diagnostics and experiments kept for reproducibility (not in the run path):
+`exp_track1.py` (stage-2 context features, all flat), `exp_pseudo.py`
+(pseudo-labelling and threshold transfer between countries), `llm_judge.py`
+(zero-shot LLM judge on uncertain pairs, rejected), `exp_pmin.py` (stage-1 cut),
+`exp_srcthr.py` (per-source thresholds), `exp_blend.py` (stage-2 blend and oracle
+ceilings), `exp_card.py` (score-gap cardinality rule), `exp_rescue.py`
+(borderline rescue model), `exp_srcexp.py` (S2/S3 expert models), `exp_ef2.py`
+(retrieval oracle, exact expected F0.5), `rescue_keys.py` (exact-key rescue),
+`anchor_bridge.py` (cross-source anchor rescue), `deep_retrieve.py` (deeper
+retrieval), `exp_frtext.py` (France text normalization for the cross-encoder),
+and the first-version
+blocking tools `blocking.py`, `build_candidates.py`, `eval_blocking.py`,
+`prune_candidates.py`, `analyze_pruning.py`.

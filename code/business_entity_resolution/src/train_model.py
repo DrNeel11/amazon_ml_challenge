@@ -32,17 +32,14 @@ import xgboost as xgb
 
 from features import FEATURE_COLS
 from stage2 import P_MIN, STAGE2_FEATURES, add_stage2_features, source_texts
-from tfidf_candidates import s1_rows
+from tfidf_candidates import s1_rows, split_countries
 
-PP = "D:/ml_amazon_work/pp"
-FEATS = "D:/ml_amazon_work/feats"
-GT = "../../../dataset/train/train_ground_truth.tsv"
-MODELS = "../../../models"
+from config import FEATS, GT, MODELS, PP, WORK
 S1_FOLD_PATHS = [f"{MODELS}/stage1_fold{i}.json" for i in (0, 1)]
 S2_PATH = f"{MODELS}/stage2.json"
 THRESH_PATH = f"{MODELS}/threshold.json"
-S2_TRAIN_CACHE = "D:/ml_amazon_work/stage2_train.parquet"
-COUNTRIES = ["India", "US"]
+S2_TRAIN_CACHE = f"{WORK}/stage2_train.parquet"
+COUNTRIES = split_countries("train")  # labelled countries (India, US)
 VAL_FRAC = 0.2
 EASY_NEG_RATE = 0.10
 BETA2 = 0.25
@@ -73,7 +70,7 @@ def new_model(n_estimators):
     return xgb.XGBClassifier(
         n_estimators=n_estimators, max_depth=10, learning_rate=0.05, subsample=0.8,
         colsample_bytree=0.8, min_child_weight=5, reg_lambda=1.0,
-        eval_metric="aucpr", tree_method="hist", n_jobs=-1, device="cuda",
+        eval_metric="aucpr", tree_method="hist", n_jobs=-1, device=os.environ.get("ER_DEVICE", "cuda"),
     )
 
 
@@ -188,8 +185,8 @@ def score_both_stages(split, country, ids_df):
     return df.select(keep).with_columns(pl.Series("prob", prob))
 
 
-S2_VAL_CACHE = "D:/ml_amazon_work/stage2_val.parquet"
-TRUTH_VAL_CACHE = "D:/ml_amazon_work/truth_val.parquet"
+S2_VAL_CACHE = f"{WORK}/stage2_val.parquet"
+TRUTH_VAL_CACHE = f"{WORK}/truth_val.parquet"
 
 
 def val_truth(val_ids):
@@ -231,7 +228,7 @@ def cmd_tune():
     prob = load_model(S2_PATH).predict_proba(to_x(frame, STAGE2_FEATURES))[:, 1].astype(np.float32)
     scored = frame.select("source1_entity_id", "entity_id", "p1", "is_match").with_columns(pl.Series("prob", prob))
     del frame
-    scored.write_parquet("D:/ml_amazon_work/val_scored.parquet")
+    scored.write_parquet(f"{WORK}/val_scored.parquet")
     print(f"val entities={truth.height} scored rows={scored.height} "
           f"positives kept={int(scored['is_match'].sum())} of {int(truth['true_count'].sum())} true pairs", flush=True)
     sweep(truth, scored)
